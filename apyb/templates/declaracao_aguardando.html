@@ -1,0 +1,6 @@
+<p>A declaração de {email} ({nome}), emitida em {emitida_em}, aguarda assinatura (SIGNING_MODE=manual).</p>
+<ol>
+<li>Assine o PDF anexo no gov.br, sem editar o documento.</li>
+<li>Publique o arquivo assinado: <code>apyb-bot declaracoes:publicar --email {email} arquivo-assinado.pdf</code></li>
+</ol>
+<p>O comando confere que é o mesmo documento, calcula o hash e envia a declaração para a pessoa. Se essa pessoa tiver mais de uma declaração aguardando assinatura, acrescente <code>--emitida-em {emitida_em_iso}</code>.</p>
