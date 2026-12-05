@@ -1,0 +1,281 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Declarações de associação da APyB (pedido, emissão e verificação)
+
+Parameters:
+  PresidenteNome:
+    Type: String
+    Description: Nome de quem preside a APyB, impresso na declaração
+  PresidenteCargo:
+    Type: String
+    Default: Presidente
+  SigningMode:
+    Type: String
+    Default: manual
+    AllowedValues: [manual, ecnpj]
+    Description: manual (assinatura no gov.br e apyb-bot declaracoes:publicar) ou ecnpj (certificado A1)
+  LegacyFirstPayment:
+    Type: String
+    Default: confirmed
+    AllowedValues: [any, confirmed]
+    Description: confirmed (padrão) = Member.get_first_payment do sistema legado; any = consulta do wiki (qualquer status)
+  CategoriasPorPreco:
+    Type: String
+    Default: price_1Pa0m7P5zaoo6rIQBDr6J3jR=Efetivo
+    Description: price_id=Categoria separados por vírgula (falta o preço do plano Estudante)
+  OrigemPermitida:
+    Type: String
+    Default: https://apyb.python.org.br
+  PrefixoSsm:
+    Type: String
+    Default: /apyb/declaracoes
+    Description: Parâmetros SecureString stripe-key, turnstile-secret e email-no-reply-password
+  SegredoEcnpj:
+    Type: String
+    Default: apyb/declaracoes/ecnpj
+    Description: Segredo do Secrets Manager com {"pkcs12_b64", "senha"} (só no modo ecnpj)
+  RetencaoAnos:
+    Type: Number
+    Default: 5
+  LimitePorEmailDia:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    Description: Pedidos por e-mail por dia (0 = sem limite); acima do limite, a mesma resposta 202 e nada é feito
+  LimitePorIpDia:
+    Type: Number
+    Default: 20
+    MinValue: 0
+    Description: Pedidos por rede (endereço IPv4 ou /64 do IPv6) por dia (0 = sem limite); acima do limite, 429
+  EnderecoAutoAplicar:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: true aplica na hora um endereço novo do cadastro do CNPJ; false espera instituicao:aprovar-endereco
+  EmailAlertas:
+    Type: String
+    Default: diretoria@python.org.br
+    Description: Recebe os alarmes de falha (confirme a inscrição no e-mail que a AWS envia depois do deploy)
+
+Conditions:
+  EhEcnpj: !Equals [!Ref SigningMode, ecnpj]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    # A API HTTP corta as rotas síncronas em 30 s; o processamento assíncrono (Stripe, assinatura e SMTP,
+    # que sozinho espera até 30 s, mais o aviso à diretoria se o envio falhar) precisa de folga.
+    Timeout: 120
+    MemorySize: 512
+
+Resources:
+  Tabela:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: email, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        # Esparso: só entra item com e-mail. A retenção apaga o e-mail e tira a declaração do índice.
+        # Só as chaves: o código relê cada item pela chave, com leitura consistente.
+        - IndexName: por_email
+          KeySchema: [{AttributeName: email, KeyType: HASH}]
+          Projection: {ProjectionType: KEYS_ONLY}
+      TimeToLiveSpecification:
+        AttributeName: expira_em
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          # Com versionamento, apagar só esconde o objeto; a retenção precisa que a versão antiga suma.
+          - Id: apaga-versoes-antigas
+            Status: Enabled
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
+
+  PoliticaDoBucket:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SoComHttps
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition:
+              Bool: {"aws:SecureTransport": "false"}
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref OrigemPermitida]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-funcao"
+      RetentionInDays: 90
+
+  Funcao:
+    Type: AWS::Serverless::Function
+    DependsOn: Logs
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-funcao"
+      CodeUri: .
+      Handler: apyb.declaracoes.handler.lambda_handler
+      EventInvokeConfig:
+        # Sem nova tentativa: o processamento não é idempotente (uma repetição emitiria outra declaração).
+        # Falhas viram aviso à diretoria dentro de Servico.processar.
+        MaximumRetryAttempts: 0
+      Environment:
+        Variables:
+          TABELA: !Ref Tabela
+          BUCKET: !Ref Bucket
+          PRESIDENTE_NOME: !Ref PresidenteNome
+          PRESIDENTE_CARGO: !Ref PresidenteCargo
+          SIGNING_MODE: !Ref SigningMode
+          LEGACY_FIRST_PAYMENT: !Ref LegacyFirstPayment
+          CATEGORIAS_POR_PRECO: !Ref CategoriasPorPreco
+          RETENCAO_ANOS: !Ref RetencaoAnos
+          LIMITE_POR_EMAIL_DIA: !Ref LimitePorEmailDia
+          LIMITE_POR_IP_DIA: !Ref LimitePorIpDia
+          ENDERECO_AUTO_APLICAR: !Ref EnderecoAutoAplicar
+          STRIPE_KEY_SSM: !Sub "${PrefixoSsm}/stripe-key"
+          TURNSTILE_SECRET_SSM: !Sub "${PrefixoSsm}/turnstile-secret"
+          EMAIL_NO_REPLY_PASSWORD_SSM: !Sub "${PrefixoSsm}/email-no-reply-password"
+          ECNPJ_SECRET_ID: !Ref SegredoEcnpj
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Tabela}
+        # Só objetos e listagem: nada de lifecycle, política, ACL ou versões do bucket.
+        - Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+              Resource: !Sub "${Bucket.Arn}/*"
+            # Sem a listagem, ler um objeto que não existe dá 403 em vez de NoSuchKey (ArquivosS3.ler).
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt Bucket.Arn
+        - SSMParameterWithSlashPrefixReadPolicy: {ParameterName: !Sub "${PrefixoSsm}/*"}
+        # O e-CNPJ só é lido no modo ecnpj; no manual, a função nem tem a permissão.
+        - !If
+          - EhEcnpj
+          - AWSSecretsManagerGetSecretValuePolicy:
+              SecretArn: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SegredoEcnpj}-*"
+          - !Ref AWS::NoValue
+        - LambdaInvokePolicy: {FunctionName: !Sub "${AWS::StackName}-funcao"}
+      Events:
+        Pedido:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: POST, Path: /declaracoes}
+        PorToken:
+          Type: HttpApi
+          Properties: {ApiId: !Ref Api, Method: GET, Path: "/declaracoes/{token}"}
+        Retencao:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 9 * * ? *)
+            Input: '{"acao": "retencao"}'
+        SincronizacaoInstituicao:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 10 ? * MON *)
+            Input: '{"acao": "sincronizar_instituicao"}'
+
+  # Servico.processar nunca falha para a Lambda (uma nova tentativa emitiria outra declaração):
+  # falhas viram a linha de log "falha ao ...", e este alarme avisa por um canal que não depende do SMTP.
+  # "alerta: ..." cobre o que ainda não falhou, mas vai falhar (o e-CNPJ perto de vencer).
+  Alertas:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref EmailAlertas
+
+  FiltroFalhas:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '?"falha ao" ?"alerta:"'
+      MetricTransformations:
+        - MetricNamespace: APyB/Declaracoes
+          MetricName: Falhas
+          MetricValue: "1"
+          DefaultValue: 0
+
+  AlarmeFalhas:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Falha ou alerta no serviço de declarações (procure "falha ao" ou "alerta:" nos logs da função)
+      Namespace: APyB/Declaracoes
+      MetricName: Falhas
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alertas]
+
+  AlarmeErros:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Erros não tratados na função de declarações
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Funcao
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Alertas]
+
+Outputs:
+  ApiUrl:
+    Description: URL da API, para DECLARACOES_API_URL no source/conf.py do wiki
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+  NomeDoBucket:
+    Value: !Ref Bucket
+  NomeDaTabela:
+    Value: !Ref Tabela
