@@ -321,3 +321,6 @@ gradle-app.setting
 # End of https://www.toptal.com/developers/gitignore/api/scala,java,python,spark,maven,sbt,gradle
 
 **/.vscode/
+# SAM
+.aws-sam/
+samconfig.toml
