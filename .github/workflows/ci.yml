@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: abatilo/actions-poetry@0dd19c9498c3dc8728967849d0d2eae428a8a3d8 # v4
+        with:
+          poetry-version: 2.5.2
+      - name: Instala as dependências
+        run: poetry install --all-extras
+      - name: Lint
+        run: poetry run ruff check .
+      - name: Formatação (só o código das declarações)
+        run: poetry run ruff format --check apyb/declaracoes tests/declaracoes
+      - name: Testes
+        run: poetry run pytest
+      - name: Importa a Lambda só com as dependências dela
+        # Pega um import de pacote que está no pyproject.toml mas não no requirements-lambda.txt.
+        # boto3 vem do runtime python3.12 da Lambda.
+        run: |
+          python -m venv /tmp/lambda
+          /tmp/lambda/bin/pip install -r requirements-lambda.txt boto3
+          PYTHONPATH=. /tmp/lambda/bin/python -c "import apyb.declaracoes.handler, apyb.declaracoes.montagem"
+      - name: Valida o template SAM
+        run: poetry run cfn-lint template.yaml --non-zero-exit-code error
+
+  sem-extras:
+    # A instalação que o apyb/comunidade usa: sem extras, só com os comandos do GitHub.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Instala sem extras
+        run: pip install .
+      - name: Os comandos de declarações não aparecem
+        run: |
+          apyb-bot --help | tee ajuda.txt
+          if grep -q "declaracoes:" ajuda.txt; then echo "declaracoes: não deveria aparecer"; exit 1; fi
+      - name: O comando do GitHub continua funcionando
+        run: apyb-bot github:new-discussion-notification --help

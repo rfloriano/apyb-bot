@@ -1,0 +1,46 @@
+# Configuração do `sam deploy` das declarações de associação, com os valores de produção.
+#
+#   cp samconfig.example.toml samconfig.toml   # o samconfig.toml fica fora do git (.gitignore)
+#   # edite o samconfig.toml: PresidenteNome e o preço do plano Estudante em CategoriasPorPreco
+#   sam build
+#   sam deploy
+#
+# Nada aqui é segredo: a chave da Stripe, o segredo do Turnstile, a senha do SMTP e o e-CNPJ ficam no SSM e no
+# Secrets Manager (README, "Configuração"), e precisam existir antes do primeiro deploy.
+# Trocar a presidência: edite PresidenteNome no samconfig.toml e rode `sam build && sam deploy` de novo.
+#
+# Cada item de parameter_overrides é Parametro="valor"; as aspas internas protegem valores com espaço.
+
+version = 0.1
+
+[default.global.parameters]
+stack_name = "apyb-declaracoes"
+
+[default.deploy.parameters]
+stack_name = "apyb-declaracoes"
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+confirm_changeset = true  # mostra o change set e pergunta antes de aplicar
+# region = "sa-east-1"    # sem esta linha, vale a região do seu perfil AWS
+parameter_overrides = [
+    # Impresso na declaração.
+    'PresidenteNome="Nome da Presidência"',
+    'PresidenteCargo="Presidente"',
+    # manual: a diretoria assina no gov.br e publica com declaracoes:publicar.
+    # Troque para ecnpj depois de criar o segredo do e-CNPJ A1 (SegredoEcnpj) no Secrets Manager.
+    'SigningMode="manual"',
+    'LegacyFirstPayment="confirmed"',
+    # price_id=Categoria separados por vírgula: troque o placeholder pelo ID do preço do plano Estudante na Stripe.
+    'CategoriasPorPreco="price_1Pa0m7P5zaoo6rIQBDr6J3jR=Efetivo,price_PREENCHA_O_ID_DO_PLANO_ESTUDANTE=Estudante"',
+    'OrigemPermitida="https://apyb.python.org.br"',
+    'PrefixoSsm="/apyb/declaracoes"',
+    'SegredoEcnpj="apyb/declaracoes/ecnpj"',
+    'RetencaoAnos="5"',
+    # Pedidos por dia; 0 = sem limite. Por e-mail: acima do limite, a mesma resposta e nada é feito.
+    # Por rede (IPv4, ou /64 no IPv6): acima do limite, 429. Uma falha do serviço devolve a cota (README).
+    'LimitePorEmailDia="1"',
+    'LimitePorIpDia="20"',
+    'EnderecoAutoAplicar="false"',
+    # Recebe os alarmes (confirme a inscrição no e-mail que a AWS manda depois do primeiro deploy).
+    'EmailAlertas="diretoria@python.org.br"',
+]

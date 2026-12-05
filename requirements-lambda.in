@@ -1,0 +1,7 @@
+httpx>=0.23.3,<0.24
+python-decouple>=3.8
+reportlab>=4.2
+segno>=1.6
+pyhanko>=0.38
+pypdf>=5.0
+tzdata
